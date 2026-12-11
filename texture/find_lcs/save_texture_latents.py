@@ -1,71 +1,95 @@
 import os
+from pathlib import Path
+
 import torch
-from diffusers import FluxPipeline
+from diffusers import AutoencoderKL
+from diffusers.image_processor import VaeImageProcessor
+from huggingface_hub import login
+from PIL import Image
 
-FLUX_PATH = "black-forest-labs/FLUX.1-dev"
-OUT_DIR = "/scratch/tmp/dorosz/texture_latents"
+BASE_DIR = Path(__file__).resolve().parent
+LATENTS_DIR = BASE_DIR / "texture_latents"
+MODEL_ID = "black-forest-labs/FLUX.1-dev"
 IMAGE_SIZE = 512
-NUM_SAMPLES_PER_TEXTURE = 5
 
-os.makedirs(OUT_DIR, exist_ok=True)
-device = "cuda" if torch.cuda.is_available() else "cpu"
 
-pipeline = FluxPipeline.from_pretrained(
-    FLUX_PATH, torch_dtype=torch.bfloat16
-).to(device)
+def pack_latents(
+    latents: torch.Tensor,
+    batch_size: int,
+    num_channels_latents: int,
+    height: int,
+    width: int,
+) -> torch.Tensor:
+    latents = latents.view(
+        batch_size, num_channels_latents, height // 2, 2, width // 2, 2
+    )
+    latents = latents.permute(0, 2, 4, 1, 3, 5)
+    latents = latents.reshape(
+        batch_size, (height // 2) * (width // 2), num_channels_latents * 4
+    )
+    return latents
 
-vae = pipeline.vae
 
-textures = [
-    "mirror",
-    "smooth glass",
-    "polished metal",
-    "shiny plastic",
-    "matte paper",
-    "rough wood",
-    "porous stone",
-    "bumpy concrete",
-]
+def main() -> None:
+    LATENTS_DIR.mkdir(parents=True, exist_ok=True)
 
-print(f"Rozpoczynam ekstrakcję dla {len(textures)} tekstur do {OUT_DIR}...")
+    hf_token = os.environ.get("HF_TOKEN", "").strip()
+    if hf_token:
+        login(token=hf_token, add_to_git_credential=False)
 
-for tex in textures:
-    prompt = f"a flat {tex} wall surface, highly detailed macro photography, full frame"
-    tex_slug = tex.replace(" ", "_")
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    dtype = torch.bfloat16 if device == "cuda" else torch.float32
 
-    for i in range(NUM_SAMPLES_PER_TEXTURE):
-        print(f"Generowanie i kodowanie: {tex} (Próbka {i+1}/{NUM_SAMPLES_PER_TEXTURE})")
+    print(f"Ładuję VAE z {MODEL_ID} na urządzenie: {device} ({dtype})...")
+    vae = AutoencoderKL.from_pretrained(
+        MODEL_ID,
+        subfolder="vae",
+        torch_dtype=dtype,
+    ).to(device)
+    vae.eval()
 
-        image = pipeline(
-            prompt,
-            height=IMAGE_SIZE,
-            width=IMAGE_SIZE,
-            num_inference_steps=20,
-            guidance_scale=3.5,
-        ).images[0]
+    vae_scale_factor = 2 ** (len(vae.config.block_out_channels) - 1)
+    image_processor = VaeImageProcessor(vae_scale_factor=vae_scale_factor)
 
-        image.save(os.path.join(OUT_DIR, f"{tex_slug}_{i}.png"))
+    png_files = sorted(LATENTS_DIR.glob("*.png"), key=lambda p: p.name.lower())
+    if not png_files:
+        print(f"Brak plików .png w: {LATENTS_DIR}")
+        return
 
-        image_tensor = pipeline.image_processor.preprocess(image).to(
-            device=device, dtype=torch.bfloat16
-        )
+    print(f"Znaleziono {len(png_files)} plików .png. Rozpoczynam kodowanie VAE...")
 
-        with torch.no_grad():
-            dist = vae.encode(image_tensor)
-            latents = dist.latent_dist.sample()
-            latents = (latents - vae.config.shift_factor) * vae.config.scaling_factor
+    with torch.inference_mode():
+        for png_path in png_files:
+            pt_path = png_path.with_suffix(".pt")
+            
+            with Image.open(png_path) as raw_img:
+                img = raw_img.convert("RGB").resize(
+                    (IMAGE_SIZE, IMAGE_SIZE), Image.Resampling.LANCZOS
+                )
 
-            h_tokens = 2 * (IMAGE_SIZE // (pipeline.vae_scale_factor * 2))
-            w_tokens = 2 * (IMAGE_SIZE // (pipeline.vae_scale_factor * 2))
-            latents = pipeline._pack_latents(
-                latents,
-                1,
-                pipeline.transformer.config.in_channels // 4,
-                h_tokens,
-                w_tokens,
+            image_tensor = image_processor.preprocess(img).to(
+                device=device, dtype=dtype
             )
 
-        out_path = os.path.join(OUT_DIR, f"{tex_slug}_{i}.pt")
-        torch.save(latents.cpu(), out_path)
+            posterior = vae.encode(image_tensor).latent_dist
+            latents = posterior.mode()
+            latents = (latents - vae.config.shift_factor) * vae.config.scaling_factor
 
-print("Gotowe. Tensory oraz podglądy zapisano w:", OUT_DIR)
+            h_tokens = 2 * (IMAGE_SIZE // (vae_scale_factor * 2))
+            w_tokens = 2 * (IMAGE_SIZE // (vae_scale_factor * 2))
+            packed = pack_latents(
+                latents,
+                batch_size=1,
+                num_channels_latents=vae.config.latent_channels,
+                height=h_tokens,
+                width=w_tokens,
+            )
+
+            torch.save(packed.cpu(), pt_path)
+            print(f"[OK] {png_path.name} -> {pt_path.name} | kształt: {tuple(packed.shape)}")
+
+    print("Gotowe. Tensory .pt zapisano w:", LATENTS_DIR)
+
+
+if __name__ == "__main__":
+    main()

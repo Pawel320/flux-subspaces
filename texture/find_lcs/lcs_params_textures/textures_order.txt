@@ -1,0 +1,8 @@
+mirror
+smooth_glass
+polished_metal
+shiny_plastic
+matte_paper
+rough_wood
+porous_stone
+bumpy_concrete
